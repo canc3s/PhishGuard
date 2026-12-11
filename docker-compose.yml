@@ -1,0 +1,160 @@
+name: phishguard
+
+services:
+  postfix:
+    image: boky/postfix
+    environment:
+      - ALLOW_EMPTY_SENDER_DOMAINS=1
+      - HOSTNAME=${POSTFIX_HOSTNAME:-mail.phishguard.local}
+      - RELAYHOST=${POSTFIX_RELAYHOST:-}
+      - RELAYHOST_USERNAME=${POSTFIX_RELAY_USER:-}
+      - RELAYHOST_PASSWORD=${POSTFIX_RELAY_password:-}
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - frontend
+      - backend
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      - VITE_API_BASE=/api
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY}
+      - FERNET_KEY=${FERNET_KEY}
+      - PHISH_BASE_URL=${PHISH_BASE_URL}
+      - HARVESTER_URL=http://harvester:5000
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - CAS_SERVER_URL=${CAS_SERVER_URL:-}
+      - DEPT_SYNC_API_URL=${DEPT_SYNC_API_URL:-}
+      - DEPT_SYNC_API_TOKEN=${DEPT_SYNC_API_TOKEN:-}
+    volumes:
+      - ./harvester-config:/harvester-config
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  phish-server:
+    build: ./phish-server
+    ports:
+      - "${PHISH_SERVER_PORT:-8080}:8080"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - PHISH_BASE_URL=${PHISH_BASE_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=3)\" 2>/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: '${PHISH_CPU_LIMIT:-2.0}'
+          memory: ${PHISH_MEM_LIMIT:-512M}
+        reservations:
+          cpus: '0.25'
+          memory: 64M
+    restart: unless-stopped
+
+  harvester:
+    build:
+      context: .
+      dockerfile: harvester/Dockerfile
+    volumes:
+      - ./theHarvester:/app/theHarvester:ro
+      - ./harvester-config:/root/.theHarvester
+    restart: unless-stopped
+
+  worker:
+    build: ./backend
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=4
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY}
+      - FERNET_KEY=${FERNET_KEY}
+      - PHISH_BASE_URL=${PHISH_BASE_URL}
+      - HARVESTER_URL=http://harvester:5000
+      - DEPT_SYNC_API_URL=${DEPT_SYNC_API_URL:-}
+      - DEPT_SYNC_API_TOKEN=${DEPT_SYNC_API_TOKEN:-}
+    volumes:
+      - ./harvester-config:/harvester-config
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  beat:
+    build: ./backend
+    command: celery -A app.worker.celery_app beat --loglevel=info --scheduler app.worker.scheduler:DatabaseScheduler
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:6379/0
+      - SECRET_KEY=${SECRET_KEY}
+      - FERNET_KEY=${FERNET_KEY}
+      - PHISH_BASE_URL=${PHISH_BASE_URL}
+      - HARVESTER_URL=http://harvester:5000
+      - DEPT_SYNC_API_URL=${DEPT_SYNC_API_URL:-}
+      - DEPT_SYNC_API_TOKEN=${DEPT_SYNC_API_TOKEN:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - PGTZ=Asia/Shanghai
+      - TZ=Asia/Shanghai
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
